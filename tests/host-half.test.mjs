@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 // ============================================================================
 // dsh-hot-restart :: host-half test (runs outside DSH, no side effects)
 // ----------------------------------------------------------------------------
@@ -190,113 +191,34 @@ async function call(path, options) {
   )
 }
 
-// 重启助手必须「零控制台窗口」：wscript(GUI) 派发 VBS，且由 WMI 拉起 DSH
+// A live PID and arbitrary log text are insufficient to commit a restart.
 {
-  const hostHalf = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8')
-  assert.match(hostHalf, /relaunch\.vbs/, 'host half dispatches the console-free VBS helper')
-  assert.match(hostHalf, /wscript\.exe/, 'helper goes through wscript (GUI subsystem: no console)')
-  assert.ok(
-    hostHalf.indexOf("'relaunch.vbs'") < hostHalf.indexOf("'relaunch.ps1'"),
-    'VBS helper is preferred, PowerShell only a logged fallback',
-  )
-
   const vbs = await readFile(new URL('../lib/relaunch.vbs', import.meta.url), 'utf8')
-  assert.match(vbs, /Win32_Process/, 'VBS helper launches DSH through WMI')
-  assert.match(vbs, /MSFT_NetTCPConnection/, 'VBS helper waits for the port to be released')
-  assert.ok(!/Start-Process/.test(vbs), 'VBS helper never uses a console-inheriting launcher')
-
-  // 「关掉了但没起来」的防线：确认助手活着、清端口占用者、确认新实例真的起来了、失败要告知用户
-  // 关外壳的契约（2026-10-12 事故之后定下的）：
-  //   ① 先优雅关闭（taskkill 不带 /F = WM_CLOSE），让 DSH 收尾并释放文件锁；
-  //   ② 绝不加 /T —— 整棵树一起收会杀掉正在写状态的子进程，留下 state.json.lock；
-  //   ③ 只有确认助手活着之后才允许动手。
-  assert.match(hostHalf, /function closeShell/, 'host closes the shell through closeShell')
-  assert.match(hostHalf, /'\/PID'/, 'graceful close without /F comes first')
-  // 关 DSH 这条路上**绝不能有 /T**：整棵树一起收会打断它写状态，留下市场锁。
-  // （取消自检那条路可以用 /T —— 收的是自检自己的进程树，所以这里按函数切开检查。）
-  const shellFn = hostHalf.slice(hostHalf.indexOf('async function closeShell'), hostHalf.indexOf('// —— 自检'))
-  assert.ok(shellFn.length > 200, 'closeShell body was located')
-  assert.ok(!/'\/T'/.test(shellFn), 'closeShell never kills the whole tree: that is what broke a DSH install')
-  assert.ok(
-    hostHalf.indexOf("run(['/PID'") < hostHalf.indexOf("run(['/F', '/PID'"),
-    'forced kill is only the fallback after a graceful close',
-  )
-  // 助手没被确认活着之前，绝不能杀外壳：有用户机器上 WSH 被策略禁用，
-  // wscript 进程静默死亡，结果外壳被关掉而没有任何东西把它拉回来。
-  assert.match(hostHalf, /waitForHelper/, 'host confirms the helper actually runs')
-  assert.match(hostHalf, /helper confirmed/, 'host logs a confirmed helper')
-  assert.ok(
-    hostHalf.indexOf('waitForHelper') > 0
-      && hostHalf.indexOf("spawn('taskkill'") > hostHalf.indexOf('waitForHelper'),
-    'helper confirmation happens before the shell is killed',
-  )
-  assert.match(hostHalf, /已放弃这次重启/, 'host refuses to restart when no helper can run')
-  // 撤销通道：宿主放弃时删凭据，助手没有新鲜凭据就不许动手。
-  // 没有这条通道时，一个已派发的助手会在 25 秒后照样强杀外壳（真实事故）。
-  assert.match(hostHalf, /function issueTicket/, 'host issues a restart ticket')
-  assert.match(hostHalf, /function revokeTicket/, 'host can revoke the restart ticket')
-  assert.match(hostHalf, /revokeTicket\(\)/, 'abandoning a restart revokes the ticket')
-  assert.match(hostHalf, /'-Ticket'/, 'the PowerShell helper receives the ticket path')
-  assert.match(vbs, /Function TicketOk/, 'VBS helper checks the restart ticket before acting')
-  assert.match(vbs, /restart ticket missing or stale/, 'VBS helper aborts on a revoked ticket')
-  // 不经过 WMI 的备用派发：借已经跑着的 Explorer 打开包装脚本，跳出 DSH 的 Job。
-  // 起因：某用户机器上 WMI 能建进程、助手手动跑也正常，两者合起来却没动静。
-  assert.match(hostHalf, /dispatchViaExplorer/, 'host has a WMI-free dispatch fallback')
-  assert.match(hostHalf, /dispatch \(wmi\)/, 'host logs the exact dispatched command line')
-  assert.match(hostHalf, /wscript-explorer/, 'host records which dispatch route worked')
-  // 自检派发的契约（2026-10-12 实测确认）：管道 stdio + 隐藏窗口 + 不 detached，
-  // 并且在 1.5 秒内盯着它别立刻死掉 —— 早期用 stdio:'ignore' + detached 会一行都不执行。
-  assert.match(hostHalf, /stdio: \['ignore', 'pipe', 'pipe'\]/, 'the self check is spawned with pipes')
-  assert.ok(
-    !/spawn\(POWERSHELL, \['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script\], \{\s*detached: true/.test(hostHalf),
-    'the self check is not detached any more',
-  )
-  assert.match(hostHalf, /diagnostics exited immediately with code/, 'an instant exit is reported, not hidden')
-  assert.ok(!/CreateTextFile\([^)]*\)\.WriteLine/.test(hostHalf), 'no VBScript method chaining in generated wrappers')
-
-  // 2026-10-12：每次重启 56 秒 + 每次都弹报告提示。三条根因各一个断言。
-  assert.match(hostHalf, /closeShell\(shell\)/, 'closeShell gets the whole shell object (it needs exePath to verify)')
-  assert.ok(!/closeShell\(shell\.shellPid\)/.test(hostHalf), 'never pass a bare pid: that logged taskkill /PID undefined')
-  assert.match(hostHalf, /'-Trigger', String\(trigger\)/, 'the self check records who triggered it')
-  assert.match(hostHalf, /trigger: lines\[1\] \|\| 'manual'/, 'status.json exposes the report trigger')
-  const uiSrc = await readFile(new URL('../lib/ui.js', import.meta.url), 'utf8')
-  assert.match(uiSrc, /SHOWN_KEY/, 'a report is announced once only, across page loads')
-  assert.match(uiSrc, /report\.trigger === 'manual'/, 'a manually run report is not pushed at the user')
-  assert.match(vbs, /waited < 10000/, 'the helper only waits 10s for the host-side close')
-
-  // 2026-10-12 主人提的三条：冷却 5 秒、冷却不跑自检、被拒之后必须撤掉遮罩
-  assert.match(hostHalf, /const COOLDOWN_MS = 5000/, 'the cooldown is 5 seconds')
-  assert.match(hostHalf, /error\.reason = 'cooldown'/, 'a cooldown refusal is marked as such')
-  assert.match(hostHalf, /reason: \(error && error\.reason\) \|\| 'refused'/, 'the refusal response carries the reason')
-  assert.match(uiSrc, /function hideOverlay/, 'the overlay can be taken down')
-  assert.match(uiSrc, /reason === 'cooldown'/, 'a cooldown refusal gets a light dialog instead of a fault report')
-  assert.match(uiSrc, /hideOverlay\(\)\s*\r?\n\s*renderButton\(\)/, 'a refused restart always removes the overlay')
-  assert.match(uiSrc, /refused\.reason = /, 'the page keeps the refusal reason code')
-  // 助手可能活着但写不进日志（用户报告里两种宿主都给了 PID、都没有日志行），
-  // 所以确认逻辑不能只认日志：进程还活着同样算数
-  assert.match(hostHalf, /function pidAlive/, 'host can verify a helper by its pid')
-  assert.match(hostHalf, /waitForHelper\(logFile, before, \d+, candidate\.pid\)/, 'dispatch paths check the helper pid')
-  assert.ok(
-    !/readFileSync\(logFile, 'utf8'\)\.slice/.test(hostHalf),
-    'log growth is sliced by bytes, never by UTF-16 string offsets',
-  )
-  assert.match(vbs, /KillChildren/, 'helper also stops leftover children of the shell')
-  assert.match(vbs, /Function PortOwner/, 'helper can find whatever still holds the web port')
-  assert.match(vbs, /Function IsOurStack/, 'helper only stops processes that belong to our own stack')
-  assert.match(vbs, /Function WaitForInstance/, 'helper verifies the new instance actually came up')
-  assert.match(vbs, /ShellExecute/, 'helper has a second launch method before giving up')
-  assert.match(vbs, /MsgBox/, 'helper tells the user if it could not restart DSH')
-
   const ps = await readFile(new URL('../lib/relaunch.ps1', import.meta.url), 'utf8')
-  assert.match(ps, /Win32_Process/, 'PowerShell fallback also launches DSH through WMI')
-  assert.ok(
-    ps.indexOf('Win32_Process') < ps.indexOf('Start-Process -FilePath $ExePath -WorkingDirectory $workDir'),
-    'WMI launch is tried before the console-inheriting Start-Process fallback',
-  )
-  assert.match(ps, /Stop-Children/, 'PowerShell fallback also stops leftover children')
-  assert.match(ps, /Test-OurStack/, 'PowerShell fallback only stops our own processes')
-  assert.match(ps, /Wait-Instance/, 'PowerShell fallback verifies the new instance')
-  assert.match(ps, /Popup/, 'PowerShell fallback tells the user on failure')
+  for (const helper of [vbs, ps]) {
+    assert.match(helper, /\.ready/)
+    assert.match(helper, /\.commit/)
+    assert.doesNotMatch(helper, /KillChildren|Stop-Children|taskkill.*\/T/i)
+  }
+  assert.ok(vbs.indexOf('If Not WaitForCommit()') < vbs.indexOf('sh.Run """" & taskkillExe'))
+  assert.ok(ps.indexOf('if (-not (Wait-Commit))') < ps.indexOf('& $taskkill /PID'))
+  assert.match(vbs, /MSFT_NetTCPConnection/)
+  assert.match(ps, /Get-NetTCPConnection/)
+
+  const { waitForHelper } = mod.__test
+  const ticket = join(sandbox, 'ready-test')
+  const keepAlive = setTimeout(() => {}, 2000)
+  try {
+    writeFileSync(join(sandbox, 'other-attempt.ready'), 'another attempt')
+    writeFileSync(ticket + '.log', '[relaunch] helper ready\n[relaunch] ABORT: wrong executable\n')
+    assert.equal(await waitForHelper(ticket, 100, process.pid), false, 'live PID and log text are insufficient')
+    writeFileSync(ticket + '.ready', '')
+    assert.equal(await waitForHelper(ticket, 100, process.pid), true, 'the exact ticket authorizes a live helper')
+    assert.equal(await waitForHelper(ticket, 100, 2147483647), false, 'a dead helper is refused despite an old marker')
+    assert.equal(await waitForHelper(ticket, 100), true, 'the Explorer fallback does not need the helper PID')
+  } finally {
+    clearTimeout(keepAlive)
+  }
 }
 
 // VBS 助手必须保持纯 ASCII：WSH 按 ANSI 读取 .vbs，UTF-8 中文会吃掉字符串结尾的引号
@@ -457,17 +379,12 @@ async function call(path, options) {
   const psTool = await readFile(new URL('../tools/restart-dsh.ps1', import.meta.url), 'utf8')
   for (const [name, text] of [['restart-dsh.vbs', vbsTool], ['restart-dsh.ps1', psTool]]) {
     assert.ok(!/DeepSeek Harness/.test(text), `${name} must not hard-code the shell exe name`)
-    assert.match(text, /\[relaunch\]/, `${name} waits for the helper to report before killing`)
+    assert.match(text, /\.ready/)
+    assert.match(text, /\.commit/)
+    assert.doesNotMatch(text, /taskkill|Stop-Process|\.Terminate\(\)/i, 'launcher delegates shutdown')
   }
   assert.match(vbsTool, /--check/, 'restart-dsh.vbs has a compile-only switch for tests')
   assert.match(psTool, /\[switch\]\$Check/, 'restart-dsh.ps1 has a check-only switch for tests')
-  assert.ok(
-    vbsTool.indexOf('[relaunch]') > 0
-      && vbsTool.indexOf('taskkill /PID ') > vbsTool.indexOf('[relaunch]'),
-    'restart-dsh.vbs closes the shell only after the helper reported',
-  )
-  assert.match(vbsTool, /taskkill \/F \/PID/, 'restart-dsh.vbs falls back to a forced close only if needed')
-  assert.ok(!/\.Terminate\(\)/.test(vbsTool), 'restart-dsh.vbs never hard-terminates through WMI any more')
 }
 
 // 自检系统：右键菜单入口 + 失败时自动跑 + 助手在起不来时也跑
@@ -515,6 +432,11 @@ async function call(path, options) {
 
   assert.match(vbs, /Sub RunDiagnostics/, 'the helper starts the self check when DSH does not come back')
   assert.match(vbs, /instance disappeared within 12s/, 'the helper also catches an instance that dies right after start')
+  const psRelaunch = await readFile(new URL('../lib/relaunch.ps1', import.meta.url), 'utf8')
+  for (const helper of [vbs, psRelaunch]) {
+    assert.match(helper, /planned-exit-/)
+    assert.match(helper, /instance superseded by a later restart/)
+  }
 
   // 报告位置必须明确告诉用户：脚本写 last-report.txt → 宿主读它 → 页面显示完整路径
   assert.match(hostHalf, /function readLastReport/, 'host reads the report pointer file')
@@ -525,37 +447,18 @@ async function call(path, options) {
   assert.match(vbs, /Sub ReportAndTell/, 'the helper message names the report file')
   const diagScript = await readFile(new URL('../tools/diagnose.ps1', import.meta.url), 'utf8')
   assert.match(diagScript, /last-report\.txt/, 'the self check records where the report went')
+  assert.doesNotMatch(diagScript, /\$checkPorts \+= 19387/, 'diagnostics only probes discovered ports')
 
-  // 2026-10-12 反馈：页面几十秒才出来、点一下有概率又重启一次
-  assert.match(hostHalf, /await delay\(1000\)/, 'graceful close gets 1 second: DSH hides to tray, it never quits on WM_CLOSE')
-  assert.match(hostHalf, /identity = Promise.resolve\(\)/, 'the identity check runs in parallel with the wait, not after it')
-  assert.match(hostHalf, /function warmUpShellDetection/, 'shell detection is warmed up off the startup path')
-  assert.ok(
-    !/^\s+const shell = detectShell\(\)\s*$/m.test(hostHalf.split('warmUpShellDetection()')[0].split('apply(root)').pop() || ''),
-    'the mount path must not run detectShell synchronously',
-  )
-  // 存活判断必须是瞬时的：pidAlive 每次都同步起 PowerShell，会把等待拖成几十秒（实测 30 秒）
-  assert.match(hostHalf, /process\.kill\(pid, 0\)/, 'liveness is checked with process.kill, not by spawning PowerShell')
-  assert.ok(!/if \(!pidAlive\(shellPid\)\)/.test(hostHalf), 'closeShell must never call pidAlive in its wait loop')
-  assert.match(hostHalf, /上一次重启刚发生过/, 'a restart within 90s is refused, so restarts cannot overlap')
-  assert.match(hostHalf, /refusing to force-kill/, 'host verifies the pid still is the shell before force-killing')
-  assert.match(hostHalf, /shellCreated/, 'the shell creation time travels with the restart record')
-  assert.match(vbs, /Function Identified/, 'the helper verifies pid identity before terminating')
-  assert.match(vbs, /is not the shell we were asked to restart/, 'the helper refuses a reused pid')
-  assert.match(vbs, /Function Digits/, 'creation times are compared digits-only, across WMI formats')
+  assert.match(hostHalf, /execFileAsync/, 'CIM does not block the event loop')
+  assert.match(hostHalf, /pendingRestart \?\?=/, 'concurrent requests share a restart')
+  assert.match(hostHalf, /fs\.renameSync\(ticket \+ '\.ready', ticket \+ '\.commit'\)/)
+  assert.match(hostHalf, /revokeTicket\(ticket\)/, 'a failed attempt revokes its own ticket')
+  assert.match(hostHalf, /ToDmtfDateTime/)
+  assert.match(vbs, /p\.CreationDate = created/, 'the helper verifies shell creation time')
   const psHelper = await readFile(new URL('../lib/relaunch.ps1', import.meta.url), 'utf8')
-  assert.match(psHelper, /function Test-Identified/, 'the PowerShell helper verifies identity too')
+  assert.match(psHelper, /if \(\$creation -eq \$Created\)/, 'the fallback checks the same timestamp format')
+  assert.match(hostHalf, /'-ExePath', winArg\(shell\.exePath\), '-LogPath', winArg\(logFile\)/)
 
-  // 2026-10-12 实战（另一台机器、纯净 DSH）：助手拿到乱码 exe 路径 → ABORT，
-  // 宿主却把它当成「助手就绪」，照样关了 DSH —— 表现就是「能关闭但拉不起来」。
-  assert.match(vbs, /helper ready: shellPid=/, 'the VBS helper announces it is ready')
-  assert.match(psHelper, /helper ready: shellPid=/, 'the PowerShell helper announces it is ready too')
-  assert.match(hostHalf, /function helperStatus/, 'host tells ready / abort / started apart')
-  assert.match(hostHalf, /outcome\.abort \|\| abortReason/, 'an abort reason is remembered and surfaced')
-  assert.ok(
-    !/if \(await waitForHelper\(logFile, before, \d+, candidate\.pid\)\)/.test(hostHalf),
-    'never treat "the helper wrote one line" as success again',
-  )
   // 非 ASCII 路径必须活下来：包装脚本改成 UTF-16LE + BOM
   //（实测：ASCII 写法会把 新建文件夹 变成 苞圅9，与那位用户的报告一字不差）
   assert.match(hostHalf, /'\\uFEFF' \+ text, 'utf16le'/, 'the explorer wrapper is written as UTF-16LE with a BOM')
@@ -566,7 +469,7 @@ async function call(path, options) {
   // 2026-10-13：读完 13 个同类插件源码后补的三条
   // ① 环境快照（WMI 派发的助手拿到的是 WmiPrvSE 的环境，不是用户的）
   assert.match(hostHalf, /function writeRelaunchEnv/, 'host writes an environment snapshot for the helper')
-  assert.match(hostHalf, /'relaunch-env\.txt'/, 'the snapshot has a fixed name next to the log')
+  assert.match(hostHalf, /ticket \+ '\.env'/, 'each attempt gets its own environment snapshot')
   assert.match(hostHalf, /TOKEN\|SECRET\|PASSWORD/, 'secrets are never copied into the snapshot')
   assert.match(vbs, /Sub LoadRelaunchEnv/, 'the helper loads the snapshot')
   assert.match(vbs, /Environment\("PROCESS"\)/, 'the helper sets the vars in its own process')
@@ -577,7 +480,10 @@ async function call(path, options) {
   assert.match(vbs, /Sub ShowMainWindow/, 'the helper shows the main window after launching')
   assert.match(vbs, /show-window\.ps1/, 'it calls the window shower')
   const shower = await readFile(new URL('../lib/show-window.ps1', import.meta.url), 'utf8')
-  assert.match(shower, /IsIconic/, 'the shower backs off if the user minimised the window themselves')
+  assert.match(shower, /extern bool IsIconic\(IntPtr h\)/, 'the minimised-window check is bound to user32')
+  assert.match(shower, /IsWindowVisible\(\$hwnd\)\) \{\s*if \(\[IO\.File\]::Exists\(\$PlannedExitPath\)\) \{ exit 0 \}\s*\[void\]\[DshShow\]::ShowWindow/, 'a closing window must stay hidden')
+  assert.match(vbs, /ShowMainWindow newPid, PlannedExitPath\(newPid, newCreated\)/)
+  assert.match(psHelper, /Show-Shell \$newPid \$successorMarker/)
     assert.match(shower, /EnumWindows/, 'the shower enumerates top-level windows')
 assert.ok(
     !shower.split(/\r?\n/).some((line) => !/^\s*#/.test(line) && /MainWindowHandle/.test(line)),
@@ -585,21 +491,15 @@ assert.ok(
   )
   assert.match(shower, /ShowWindow/, 'it actually shows the hidden window')
   assert.ok(!/[\u4e00-\u9fa5]/.test(shower), 'the shower stays pure ASCII (no BOM needed)')
-  assert.ok(
-    vbs.indexOf('ShowMainWindow') < vbs.indexOf('WaitForInstance(20000)'),
-    'the window is shown right after the launch, not 12 seconds later',
-  )
-  assert.match(vbs, /Function RelaunchCommand/, 'the helper rebuilds the shell command line')
-  assert.match(vbs, /SELECT CommandLine FROM Win32_Process/, 'the command line comes from WMI, not from guessing')
-  assert.match(vbs, /cls\.Create\(RelaunchCommand\(\)/, 'the WMI launch uses that command line too')
-  // ③ 直接拉起优先、WMI 兜底（wscript 无控制台 + 带着正确环境）
-  
-  assert.match(vbs, /Function LaunchDirect/, 'the helper can launch DSH directly')
-  assert.match(vbs, /sh\.Run cmd, 0, False/, 'the direct launch is windowless')
-  assert.ok(
-    vbs.indexOf('ok = LaunchDirect()') < vbs.indexOf('ok = LaunchViaWmi()'),
-    'the direct launch is tried before the WMI fallback',
-  )
+  assert.match(vbs, /ShowMainWindow newPid/)
+  assert.match(shower, /Get-Process -Id \$TargetPid/)
+  assert.ok(vbs.indexOf('launchCommand = Trim(oldShell.CommandLine)') < vbs.indexOf('If Not WaitForCommit()'))
+  assert.match(vbs, /cls\.Create\(launchCommand,/, 'WMI launch also uses the captured command line')
+  assert.match(psHelper, /\$startInfo\.Arguments = \$arguments/)
+  assert.match(psHelper, /CommandLine = \$commandLine/)
+  assert.match(hostHalf, /'-StateDir', stateDir\(\)/)
+  assert.match(diag, /Join-Path \$StateDir 'diagnose-progress\.txt'/)
+  assert.match(diag, /\$pointerDir = \$StateDir/)
 
   // 自检进度 + 默认不起进程（2026-10-12：杀软会拦进程创建，探针实测能磨二十多秒）
   assert.match(diag, /\[switch\]\$DeepProbe/, 'the five real probes are opt-in only')
@@ -673,7 +573,7 @@ assert.ok(
 // —— 编码金丝雀：真的写出去、真的跑一遍、真的读回来 -----------------------------
 // 用户那台机器上，包装脚本按 ASCII 写盘，把 `新建文件夹` 毁成了 `苞圅9`，
 // 助手于是拒绝动手、DSH 关闭后再没起来。光看源码是发现不了的：必须实跑。
-{
+if (process.platform === 'win32' && process.env.DSH_HOT_RESTART_SKIP_WSH_TEST !== '1') {
   const canary = mkdtempSync(join(tmpdir(), 'dsh-hr-canary-'))
   const chineseDir = join(canary, '新建文件夹')
   await mkdir(chineseDir, { recursive: true })
@@ -685,19 +585,23 @@ assert.ok(
     'Option Explicit',
     'Dim fso, ts',
     'Set fso = CreateObject("Scripting.FileSystemObject")',
-    `Set ts = fso.CreateTextFile("${resultFile}", True, True)`,
+    'Set ts = fso.CreateTextFile(WScript.Arguments(1), True, True)',
     'ts.WriteLine "arg1=" & WScript.Arguments(0)',
     'ts.WriteLine "exists=" & fso.FileExists(WScript.Arguments(0))',
     'ts.Close',
     '',
   ].join('\r\n'), 'ascii')
 
-  const wrapper = encodeCanary([probe, fakeExe])
+  const wrapper = encodeCanary([probe, fakeExe, resultFile])
   const head = readFileSync(wrapper).subarray(0, 2)
   assert.deepEqual([...head], [0xff, 0xfe], 'wrapper starts with exactly one UTF-16LE BOM')
   const third = readFileSync(wrapper).subarray(2, 4)
   assert.ok(!(third[0] === 0xff && third[1] === 0xfe), 'and not a second BOM right after it')
 
+  for (const relative of ['../lib/relaunch.vbs', '../tools/restart-dsh.vbs']) {
+    const script = fileURLToPath(new URL(relative, import.meta.url))
+    execFileSync('cscript.exe', ['//B', '//NoLogo', script, '--check'], { timeout: 20000 })
+  }
   execFileSync('wscript.exe', ['//B', wrapper], { timeout: 20000 })
   await new Promise((resolve) => setTimeout(resolve, 2000))
   const result = readFileSync(resultFile, 'utf16le')

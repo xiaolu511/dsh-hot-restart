@@ -27,11 +27,17 @@ param(
   [string]$Trigger = 'manual',
   # 默认**不实测**五条派发通道：那要真的起脚本宿主进程，杀毒软件会拦、会弹授权窗口，
   # 在某些机器上还要磨十几秒。加 -DeepProbe 才跑实测。
-  [switch]$DeepProbe
+  [switch]$DeepProbe,
+  [string]$StateDir
 )
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+if (-not $StateDir) {
+  $StateDir = if ($env:DSH_HOT_RESTART_HOME) { $env:DSH_HOT_RESTART_HOME } else { Join-Path $dshHome 'hot-restart' }
+}
+$StateDir = [IO.Path]::GetFullPath($StateDir)
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $report = New-Object System.Collections.Generic.List[string]
 $work = Join-Path $env:TEMP ('dsh-hr-diag-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -40,7 +46,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 function Line([string]$text = '') { $script:report.Add($text) }
 # 运行轨迹：被「隐藏窗口」启动时如果中途死掉，主报告是空的 —— 只有这条轨迹能定位死在哪一步。
 # 它落在插件状态目录里，跟前缀 restart.log 放一起，方便远程判断。
-$script:traceFile = Join-Path $env:USERPROFILE '.dsh\hot-restart\diagnose-run.log'
+$script:traceFile = Join-Path $StateDir 'diagnose-run.log'
 function Trace([string]$step) {
   try {
     $dir = Split-Path -Parent $script:traceFile
@@ -54,7 +60,7 @@ Trace ("start pid=$PID outDir=$OutDir runspace=$($PSVersionTable.PSVersion)")
 # 用户点完自检到出报告有十几秒，中间必须让他看得见 —— 进度写进一个固定文件，
 # 由 tools/diagnose-progress.hta 那个小窗口读出来显示。
 # ⚠️ 编码：**UTF-16LE（-Encoding Unicode）**，窗口用 TristateTrue 读，两边必须对上。
-$script:progressFile = Join-Path $env:USERPROFILE '.dsh\hot-restart\diagnose-progress.txt'
+$script:progressFile = Join-Path $StateDir 'diagnose-progress.txt'
 $script:totalSteps = 8
 function Step([int]$n, [string]$label) {
   Say ("[{0}/{1}] {2}" -f $n, $script:totalSteps, $label)
@@ -163,19 +169,18 @@ foreach ($h in $hosts) {
 # ---------------------------------------------------------------- 插件状态 ----
 Step 3 '插件安装状态'
 Head '三、插件安装状态'
-$profileDir = Join-Path $env:USERPROFILE '.dsh\profiles\desktop'
+$profileDir = Join-Path $dshHome 'profiles\desktop'
 $pluginDir = Join-Path $profileDir 'node_modules\dsh-hot-restart'
-$stateDir = Join-Path $env:USERPROFILE '.dsh\hot-restart'
 Note 'profile 目录' $profileDir
 Note '插件目录' $pluginDir
 Note '插件是否安装' (Test-Path $pluginDir)
 try {
-  $profPkg = Get-Content (Join-Path $profileDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $profPkg = Get-Content (Join-Path $profileDir 'package.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
   Note '依赖写法' $profPkg.dependencies.'dsh-hot-restart'
   Note 'bundle 已启用' ([bool]($profPkg.dsh.profile.bundles -contains 'dsh-hot-restart'))
 } catch { Line "  读取 profile package.json 失败: $($_.Exception.Message)" }
 try {
-  $pkg = Get-Content (Join-Path $pluginDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $pkg = Get-Content (Join-Path $pluginDir 'package.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
   Note '磁盘上的版本' $pkg.version
 } catch { Line "  读取插件 package.json 失败: $($_.Exception.Message)" }
 Line ''
@@ -192,17 +197,14 @@ foreach ($rel in @('cordis.patch.yml','lib\index.js','lib\ui.js','lib\relaunch.v
   }
 }
 Line ''
-Line '  插件状态目录 %USERPROFILE%\.dsh\hot-restart：'
+Line ("  {0}: {1}" -f '状态目录', $StateDir)
 if (Test-Path $stateDir) {
   Get-ChildItem $stateDir -Force | ForEach-Object { Line ("    {0,-26} {1,10:N0} 字节  改于 {2}" -f $_.Name, $_.Length, $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')) }
 } else { Line '    (不存在)' }
 $logPath = Join-Path $stateDir 'restart.log'
-$ticketPath = Join-Path $stateDir 'restart-ticket.json'
-if (Test-Path $ticketPath) {
-  $t = Get-Item $ticketPath
-  Note '重启凭据残留' ("{0}（改于 {1}）" -f $ticketPath, $t.LastWriteTime)
-  Verdict '存在 restart-ticket.json：如果它不是刚刚写的，说明上一次重启可能被中断（新版助手会因凭据过期而拒绝动手，这是保护）'
-} else { Note '重启凭据残留' '无（正常）' }
+$tickets = @(Get-ChildItem -LiteralPath $StateDir -Filter 'restart-*' -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -ne 'restart-ticket.json' -and $_.Name -notlike '*.log' })
+foreach ($ticketFile in $tickets) { Note 'Restart ticket file' ("{0} ({1})" -f $ticketFile.Name, $ticketFile.LastWriteTime) }
 
 # ---------------------------------------------------------------- 能力矩阵 ----
 Step 4 '派发能力矩阵（关键）'
@@ -591,7 +593,7 @@ Head '七、插件本地路由'
 #    2026-10-12 实测整步 4 秒全是这么来的。
 $checkPorts = @()
 foreach ($l in $dshListeners) { if ($checkPorts -notcontains $l.Port) { $checkPorts += $l.Port } }
-if ($checkPorts -notcontains 19387) { $checkPorts += 19387 }
+if ($checkPorts.Count -eq 0) { Line '  未发现 DSH 监听端口，跳过路由检查。' }
 foreach ($port in $checkPorts) {
   foreach ($path in @('/dsh-hot-restart/status.json', '/dsh-hot-restart/ui.js')) {
     $url = "http://127.0.0.1:$port$path"
@@ -652,23 +654,23 @@ Trace 'writing report'
 $all = @($envBlock) + @($script:report)
 try {
   if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
-  Set-Content -LiteralPath $outFile -Value $all -Encoding UTF8
+  Set-Content -LiteralPath $outFile -Value $all -Encoding UTF8 -ErrorAction Stop
   Write-Host ''
   Write-Host "报告已写出：$outFile" -ForegroundColor Green
-  Progress-Done $outFile
 } catch {
   $outFile = Join-Path $env:TEMP ("dsh-hot-restart-诊断报告-$stamp.txt")
-  Set-Content -LiteralPath $outFile -Value $all -Encoding UTF8
+  Set-Content -LiteralPath $outFile -Value $all -Encoding UTF8 -ErrorAction Stop
   Write-Host "指定目录写不进去，已改写到：$outFile" -ForegroundColor Yellow
 }
 
 # 把报告路径记到一个固定的小文件里：页面和重启助手都靠它告诉用户「文件在哪」。
 # 第一行是路径，第二行是触发来源（页面据此决定要不要弹提示：manual 的不弹）。
 try {
-  $pointerDir = Join-Path $env:USERPROFILE '.dsh\hot-restart'
+  $pointerDir = $StateDir
   if (-not (Test-Path -LiteralPath $pointerDir)) { New-Item -ItemType Directory -Force -Path $pointerDir | Out-Null }
   Set-Content -LiteralPath (Join-Path $pointerDir 'last-report.txt') -Value @($outFile, $Trigger) -Encoding UTF8
 } catch { }
+Progress-Done $outFile
 Write-Host ''
 Write-Host "报告位置会显示在 DSH 页面上，也可以直接看这个文件：" -ForegroundColor Cyan
 Write-Host "  $outFile" -ForegroundColor Cyan
@@ -681,4 +683,4 @@ Write-Host '结论速览：' -ForegroundColor Cyan
 foreach ($v in $verdicts) { Write-Host "  · $v" }
 Write-Host ''
 Write-Host '把这个 txt 文件整个发出去就行，不需要再跑别的东西。' -ForegroundColor Cyan
-try { Start-Process -FilePath 'notepad.exe' -ArgumentList @($outFile) } catch { }
+try { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f $outFile) } catch { }

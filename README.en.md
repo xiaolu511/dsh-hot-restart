@@ -91,10 +91,8 @@ possible and hovering shows the reason. It turns amber while a restart is runnin
 3. It dispatches `wscript.exe //B lib\relaunch.vbs` through WMI. wscript is a GUI-subsystem program
    and creates no console. Processes created through WMI leave the DSH job object, so the helper
    survives the shell;
-4. The host answers the page, then runs `taskkill /F` on the shell process 700 ms later;
-5. The helper waits for the shell to exit, force-terminates it through WMI if that takes longer than
-   25 seconds, waits for the port to be released, and finally starts DSH through WMI, so the new
-   instance inherits no console.
+4. The helper verifies the shell PID, executable path, and creation time. It captures the original command line and signals readiness. The host then commits the request.
+5. The helper asks the shell to close. If it times out, the helper rechecks its identity before forcing it to exit. It waits for the old port to clear, then launches DSH with the captured arguments and shows the new window.
 
 Logs live in `$DSH_HOME/hot-restart/`: `restart.log` and `last-restart.json`.
 
@@ -105,7 +103,7 @@ dsh-hot-restart/
 ├─ cordis.patch.yml          # bundle mount declaration
 ├─ lib/
 │  ├─ index.js               # host half: injection row + /dsh-hot-restart/* routes + restart orchestration
-│  ├─ relaunch.vbs           # preferred helper: zero console, waits for the shell, starts DSH via WMI
+│  ├─ relaunch.vbs           # preferred helper: verifies, closes, and relaunches DSH
 │  ├─ relaunch.ps1           # helper fallback, only used when wscript or VBScript is disabled
 │  └─ ui.js                  # page half: the fixed button, no build step
 ├─ tools/

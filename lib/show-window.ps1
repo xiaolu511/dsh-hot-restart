@@ -26,7 +26,9 @@
 param(
   [int]$ReadyTimeoutSec = 45,
   [int]$HoldSec = 12,
-  [string]$ProcessName = 'DeepSeek Harness'
+  [Parameter(Mandatory = $true)][int]$TargetPid,
+  [Parameter(Mandatory = $true)][string]$PlannedExitPath,
+  [string]$PlaceholderTitle = 'DeepSeek Harness'
 )
 
 $ErrorActionPreference = 'Continue'
@@ -40,6 +42,7 @@ public class DshShow {
   public delegate bool EnumProc(IntPtr h, IntPtr p);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr p);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
@@ -49,10 +52,12 @@ public class DshShow {
   private static List<IntPtr> _found;
   private static uint[] _pids;
   private static bool _wantReady;
-  public static List<IntPtr> Find(uint[] pids, bool wantReady) {
+  private static string _placeholderTitle;
+  public static List<IntPtr> Find(uint[] pids, bool wantReady, string placeholderTitle) {
     _found = new List<IntPtr>();
     _pids = pids;
     _wantReady = wantReady;
+    _placeholderTitle = placeholderTitle;
     EnumWindows(new EnumProc(Collect), IntPtr.Zero);
     return _found;
   }
@@ -72,7 +77,7 @@ public class DshShow {
     if (_wantReady) {
       // Not ready while the title is empty or still the placeholder.
       if (t.Length == 0) { return true; }
-      if (t == "DeepSeek Harness") { return true; }
+      if (t == "DeepSeek Harness" || t == _placeholderTitle) { return true; }
     }
     _found.Add(h);
     return true;
@@ -88,9 +93,8 @@ $SW_SHOW = 5
 $SW_RESTORE = 9
 
 function DshMainWindow([bool]$readyOnly) {
-  $pids = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
-  if ($pids.Count -eq 0) { return $null }
-  $hits = @([DshShow]::Find($pids, $readyOnly))
+  if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { return $null }
+  $hits = @([DshShow]::Find(@([uint32]$TargetPid), $readyOnly, $PlaceholderTitle))
   if ($hits.Count -eq 0) { return $null }
   return $hits[0]
 }
@@ -103,6 +107,7 @@ function DshMainWindow([bool]$readyOnly) {
 $deadline = (Get-Date).AddSeconds($ReadyTimeoutSec)
 $hwnd = $null
 while ((Get-Date) -lt $deadline) {
+  if ([IO.File]::Exists($PlannedExitPath)) { exit 0 }
   $hwnd = DshMainWindow $true
   if ($null -ne $hwnd) { break }
   Start-Sleep -Milliseconds 300
@@ -119,11 +124,13 @@ if ($null -eq $hwnd) {
 $holdUntil = (Get-Date).AddSeconds($HoldSec)
 $shownOnce = $false
 while ((Get-Date) -lt $holdUntil) {
+  if ([IO.File]::Exists($PlannedExitPath)) { exit 0 }
   $current = DshMainWindow $false
   if ($null -ne $current) {
     $hwnd = $current
     if ([DshShow]::IsIconic($hwnd)) { break }
     if (-not [DshShow]::IsWindowVisible($hwnd)) {
+      if ([IO.File]::Exists($PlannedExitPath)) { exit 0 }
       [void][DshShow]::ShowWindow($hwnd, $SW_RESTORE)
       [void][DshShow]::ShowWindow($hwnd, $SW_SHOW)
       [void][DshShow]::SetWindowPos($hwnd, $HWND_TOP, 0, 0, 0, 0, ($SWP_NOMOVE -bor $SWP_NOSIZE -bor $SWP_SHOWWINDOW))

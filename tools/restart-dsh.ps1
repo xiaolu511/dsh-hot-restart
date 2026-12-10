@@ -1,24 +1,5 @@
-# ============================================================================
-# dsh-hot-restart :: standalone restart (no plugin, no page needed)
-# ----------------------------------------------------------------------------
-# Double-click tools\restart-dsh.cmd (or run this script) to close the DSH
-# desktop shell and bring it back automatically. Useful for the ONE restart
-# needed right after installing the plugin, and as a rescue path.
-#
-# Same mechanism as the plugin: spawn the relaunch helper through WMI (outside
-# the DSH Windows Job object), then terminate the Electron shell process.
-#
-# Two hard lessons are baked in here:
-#   1) Never look for a hard-coded exe name - builds differ ("DeepSeek
-#      Harness.exe", "DSH Desktop.exe"). Match by name pattern instead.
-#   2) Never kill the shell before the helper proved it is alive, otherwise a
-#      silent helper leaves the user with no DSH at all.
-#
-# -Check compiles nothing but exits immediately: used by the test suite so it
-# never touches a running DSH.
-#
-# Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less .ps1 as ANSI.
-# ============================================================================
+# Launch a detached helper from the terminal. -Check exits before process discovery.
+# Keep ASCII for Windows PowerShell 5.1.
 param(
   [switch]$Check
 )
@@ -51,13 +32,16 @@ if (-not (Test-Path -LiteralPath $helper)) {
   exit 2
 }
 
-$logDir = Join-Path $env:USERPROFILE '.dsh\hot-restart'
-New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$dshHome = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+$logDir = if ($env:DSH_HOT_RESTART_HOME) { $env:DSH_HOT_RESTART_HOME } else { Join-Path $dshHome 'hot-restart' }
+$logDir = [IO.Path]::GetFullPath($logDir)
+New-Item -ItemType Directory -Force -Path $logDir -ErrorAction Stop | Out-Null
 $log = Join-Path $logDir 'restart.log'
-
-function Get-LogSize {
-  try { return (Get-Item -LiteralPath $log -ErrorAction Stop).Length } catch { return 0 }
+if (-not $shell.CreationDate) {
+  Write-Host '[dsh-hot-restart] Could not verify the shell creation time.'
+  exit 2
 }
+$createdAt = [System.Management.ManagementDateTimeConverter]::ToDmtfDateTime($shell.CreationDate)
 
 # The web port belongs to the host half, which is a child of the shell.
 $port = 0
@@ -71,65 +55,50 @@ try {
   }
 } catch { }
 
-function Start-Helper([string]$CommandLine) {
+function Start-Helper([string]$Executable, [string]$Arguments, [int]$TimeoutSeconds) {
+  $ticket = Join-Path $logDir ('restart-' + [guid]::NewGuid())
+  $committed = $false
   try {
-    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $CommandLine }
-    Write-Host "[dsh-hot-restart] helper pid $($created.ProcessId) rv $($created.ReturnValue)"
-    return $created.ReturnValue -eq 0
-  } catch {
-    Write-Host "[dsh-hot-restart] helper dispatch failed: $($_.Exception.Message)"
-    return $false
-  }
-}
+    [IO.File]::WriteAllText($ticket, '')
+    $command = '"{0}" {1}' -f $Executable, $Arguments.Replace('<ticket>', $ticket)
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $command } -ErrorAction Stop
+    if ($created.ReturnValue -ne 0 -or -not $created.ProcessId) { return $false }
 
-function Wait-HelperReport([int]$Before, [int]$TimeoutSeconds) {
-  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-  while ((Get-Date) -lt $deadline) {
-    if ((Get-LogSize) -gt $Before) {
-      try {
-        $tail = Get-Content -LiteralPath $log -Raw -ErrorAction SilentlyContinue
-        if ($tail -and $tail.Contains("[relaunch]")) { return $true }
-      } catch { }
+    $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+      if (-not (Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue)) { return $false }
+      if ([IO.File]::Exists("$ticket.ready")) {
+        [IO.File]::Move("$ticket.ready", "$ticket.commit")
+        $committed = $true
+        return $true
+      }
+      Start-Sleep -Milliseconds 150
+    } while ([datetime]::UtcNow -lt $deadline)
+  } catch { Write-Host "[dsh-hot-restart] helper dispatch failed: $($_.Exception.Message)" }
+  finally {
+    if (-not $committed) {
+      foreach ($file in @($ticket, "$ticket.ready", "$ticket.commit")) {
+        try { [IO.File]::Delete($file) } catch { }
+      }
     }
-    Start-Sleep -Milliseconds 250
   }
   return $false
 }
 
 $launcherExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$before = Get-LogSize
-$cmd = '"{0}" //B "{1}" {2} "{3}" "{4}" {5}' -f $launcherExe, $helper, $shell.ProcessId, $shell.ExecutablePath, $log, $port
-Start-Helper $cmd | Out-Null
-$ok = Wait-HelperReport $before 8
-
+$vbsArgs = '//B "{0}" {1} "{2}" "{3}" {4} "<ticket>" "{5}"' -f $helper, $shell.ProcessId, $shell.ExecutablePath, $log, $port, $createdAt
+$ok = Start-Helper $launcherExe $vbsArgs 8
 if (-not $ok) {
-  # VBS helper stayed silent (WSH blocked, sandbox, AV...): try the PowerShell helper.
-  $psHelper = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\lib\relaunch.ps1'))
+  $psHelper = Join-Path $PSScriptRoot '..\lib\relaunch.ps1'
   if (Test-Path -LiteralPath $psHelper) {
-    Write-Host "[dsh-hot-restart] the VBS helper did not report; trying the PowerShell helper"
+    Write-Host '[dsh-hot-restart] Trying the PowerShell helper.'
     $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $psCmd = '"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{1}" -ShellPid {2} -ExePath "{3}" -LogPath "{4}" -Port {5}' -f `
-      $psExe, $psHelper, $shell.ProcessId, $shell.ExecutablePath, $log, $port
-    Start-Helper $psCmd | Out-Null
-    $ok = Wait-HelperReport $before 12
+    $psArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -ShellPid {1} -ExePath "{2}" -LogPath "{3}" -Port {4} -Ticket "<ticket>" -Created "{5}"' -f $psHelper, $shell.ProcessId, $shell.ExecutablePath, $log, $port, $createdAt
+    $ok = Start-Helper $psExe $psArgs 12
   }
 }
-
 if (-not $ok) {
-  Write-Host "[dsh-hot-restart] no relaunch helper came up, so DSH was left running."
-  Write-Host "[dsh-hot-restart] nothing was closed. Restart DSH from the tray icon or the Start menu."
+  Write-Host '[dsh-hot-restart] No helper was ready. DSH was left running.'
   exit 3
 }
-
-Write-Host "[dsh-hot-restart] helper is alive; terminating shell pid $($shell.ProcessId) ..."
-Start-Sleep -Milliseconds 600
-
-try {
-  Stop-Process -Id $shell.ProcessId -Force -ErrorAction Stop
-  Write-Host "[dsh-hot-restart] shell terminated. DSH should reappear in a few seconds."
-  Write-Host "[dsh-hot-restart] log: $log"
-  exit 0
-} catch {
-  Write-Host "[dsh-hot-restart] could not terminate the shell: $($_.Exception.Message)"
-  exit 4
-}
+Write-Host "[dsh-hot-restart] Restart accepted. Log: $log"

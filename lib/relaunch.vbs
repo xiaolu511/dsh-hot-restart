@@ -1,41 +1,24 @@
 ' ============================================================================
 ' dsh-hot-restart :: relaunch helper (console-free)
 ' ----------------------------------------------------------------------------
-' Dispatched by the plugin host half through WMI:
-'   wscript.exe //B relaunch.vbs <ShellPid> <ExePath> <LogPath> <Port>
-'
-' WHY wscript + VBS instead of PowerShell:
-'   1) It must be created through WMI: DSH's processes live inside a Windows Job
-'      object, so anything spawned as a child dies with the Electron shell. A
-'      WMI-created process is owned by WmiPrvSE and survives the shell.
-'   2) wscript.exe is a GUI-subsystem program: it creates NO console window.
-'      powershell.exe is a console program, and Windows 11 hands consoles to
-'      Windows Terminal, which opens a VISIBLE window even with
-'      -WindowStyle Hidden. The relaunched DSH then inherited that console, so
-'      closing the window killed DSH. That was the black window bug.
-'
-' Flow: wait for the shell to exit -> force-kill fallback (+ its children) ->
-'       release the web port (stop whatever still holds it) -> start DSH
-'       through WMI -> VERIFY it actually came up, retry with alternates, and
-'       if everything fails show a message box instead of leaving the user
-'       with a closed DSH and no explanation.
-'
-' !! KEEP THIS FILE PURE ASCII !!
-'   Windows Script Host reads .vbs as ANSI unless the file has a UTF-16 BOM.
-'   UTF-8 Chinese text in a string literal can swallow the closing quote and
-'   the whole script fails to compile. Comments/strings must stay ASCII.
-'   Chinese text for the message box is built with ChrW() codes on purpose.
+' Dispatched by the host or standalone launcher with a unique restart ticket.
+' The validated helper claims the ticket, waits for the launcher's commit, and
+' owns shutdown and relaunch. Keep this file ASCII for Windows Script Host.
 ' ============================================================================
 Option Explicit
 
 Dim shellPid, exePath, logPath, portNo, ticket, created
-Dim fso, svc, sh, workDir, waited, ok, owner, rp
-Dim exeName, msgFail
+Dim fso, svc, sh, workDir, waited, ok, rp
+Dim phaseStart, portFree
+Dim msgFail, oldShell, launchCommand, launchArgs, previousInstances, newPid, newCreated, exitMarker, taskkillExe, listenerBefore, listenerAfter
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set sh = CreateObject("WScript.Shell")
 
-If WScript.Arguments.Count < 4 Then
+If WScript.Arguments.Count = 1 Then
+  If LCase(WScript.Arguments(0)) = "--check" Then WScript.Quit 0
+End If
+If WScript.Arguments.Count <> 6 Then
   WScript.Quit 2
 End If
 
@@ -43,23 +26,11 @@ shellPid = CLng(WScript.Arguments(0))
 exePath = WScript.Arguments(1)
 logPath = WScript.Arguments(2)
 portNo = CLng(WScript.Arguments(3))
-' Optional 5th argument: the host's restart ticket. When one is given, the helper
-' must find it fresh before it may terminate anything: a cancelled restart must
-' not be executed 25 seconds later by a stray helper. That mistake cost a user
-' their DSH install on 2026-10-12.
-ticket = ""
-If WScript.Arguments.Count >= 5 Then ticket = "" & WScript.Arguments(4)
-' Optional 7th argument: when the shell was created (WMI datetime). Windows reuses
-' PID values, so this is how we make sure the process we are about to stop really
-' is the shell we were asked to restart, and not some unrelated program.
-created = ""
-If WScript.Arguments.Count >= 7 Then created = "" & WScript.Arguments(6)
+ticket = WScript.Arguments(4)
+created = WScript.Arguments(5)
+If shellPid <= 0 Or ticket = "" Or created = "" Then WScript.Quit 2
 workDir = fso.GetParentFolderName(exePath)
-exeName = fso.GetFileName(exePath)
-
-' Environment snapshot handed to us by the host: we were dispatched through WMI, so
-' our own environment is WmiPrvSE's, not the user's. Load it before launching DSH.
-LoadRelaunchEnv
+taskkillExe = sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\taskkill.exe"
 
 ' Built with ChrW so this file stays pure ASCII.
 msgFail = "DSH was closed but could not be restarted automatically." & vbCrLf & vbCrLf _
@@ -91,81 +62,49 @@ Function Alive(pid)
   On Error GoTo 0
 End Function
 
-Sub TerminatePid(pid, why)
+Function QueryProcess(pid)
+  Dim q, p
+  Set QueryProcess = Nothing
+  On Error Resume Next
+  Set q = svc.ExecQuery("SELECT * FROM Win32_Process WHERE ProcessId=" & pid)
+  If IsObject(q) Then
+    For Each p In q
+      Set QueryProcess = p
+    Next
+  End If
+  On Error GoTo 0
+End Function
+
+Function Identified(p)
+  Identified = False
+  If p Is Nothing Then Exit Function
+  If IsNull(p.ExecutablePath) Or IsNull(p.CreationDate) Then Exit Function
+  Identified = StrComp(p.ExecutablePath, exePath, 1) = 0 And p.CreationDate = created
+End Function
+
+Function WaitForCommit()
+  Dim i, committed
+  WaitForCommit = False
+  committed = ticket & ".commit"
   On Error Resume Next
   Err.Clear
-  GetObject("winmgmts:\\.\root\cimv2:Win32_Process.Handle='" & pid & "'").Terminate()
-  If Err.Number <> 0 Then
-    WriteLog "terminate pid=" & pid & " failed: " & Err.Number & " " & Err.Description
-  Else
-    WriteLog "terminated pid=" & pid & " (" & why & ")"
-  End If
-  On Error GoTo 0
-End Sub
-
-' Windows reuses PID values. Before stopping anything we check that the process
-' still is what we think it is: same executable as the shell, and - when the host
-' told us - the same creation time. Otherwise we leave it alone and say so.
-Function Digits(text)
-  Dim i, ch, out
-  out = ""
-  For i = 1 To Len(text)
-    ch = Mid(text, i, 1)
-    If ch >= "0" And ch <= "9" Then out = out & ch
+  fso.MoveFile ticket, ticket & ".ready"
+  If Err.Number <> 0 Then Exit Function
+  WriteLog "helper ready: shellPid=" & shellPid & " port=" & portNo
+  For i = 1 To 120
+    If fso.FileExists(committed) Then
+      Err.Clear
+      fso.DeleteFile committed
+      WaitForCommit = Err.Number = 0
+      Exit Function
+    End If
+    If Not fso.FileExists(ticket & ".ready") Then
+      ' The launcher renames .ready on commit, so recheck after observing its absence.
+      If Not fso.FileExists(committed) Then Exit Function
+    End If
+    WScript.Sleep 250
   Next
-  Digits = out
-End Function
-
-Function Identified(pid)
-  Dim q, p, wantCreated, gotCreated
-  Identified = False
-  If pid <= 0 Then Exit Function
-  On Error Resume Next
-  Set q = svc.ExecQuery("SELECT ExecutablePath, CreationDate FROM Win32_Process WHERE ProcessId=" & pid)
-  If IsObject(q) Then
-    For Each p In q
-      If StrComp(CStr(p.ExecutablePath), exePath, 1) <> 0 Then
-        WriteLog "identity check failed for pid=" & pid & ": exe is " & CStr(p.ExecutablePath)
-        Exit Function
-      End If
-      If created <> "" Then
-        wantCreated = Left(Digits(created), 14)
-        gotCreated = Left(Digits(CStr(p.CreationDate)), 14)
-        If wantCreated <> "" And gotCreated <> "" And wantCreated <> gotCreated Then
-          WriteLog "identity check failed for pid=" & pid & ": created " & gotCreated & " but expected " & wantCreated
-          Exit Function
-        End If
-      End If
-      Identified = True
-    Next
-  End If
-  On Error GoTo 0
-End Function
-
-Sub KillChildren(parentPid)
-  Dim q, p
-  On Error Resume Next
-  Set q = svc.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ParentProcessId=" & parentPid)
-  If IsObject(q) Then
-    For Each p In q
-      TerminatePid p.ProcessId, "child of shell"
-    Next
-  End If
-  On Error GoTo 0
-End Sub
-
-' The host writes a ticket right before dispatching us and deletes it if it gives
-' up. Fresh ticket = the restart is still wanted; missing or stale = do nothing.
-Function TicketOk()
-  Dim f
-  TicketOk = True
-  If ticket = "" Then Exit Function
-  TicketOk = False
-  On Error Resume Next
-  If fso.FileExists(ticket) Then
-    Set f = fso.GetFile(ticket)
-    If DateDiff("s", f.DateLastModified, Now) < 180 Then TicketOk = True
-  End If
+  fso.DeleteFile ticket & ".ready"
   On Error GoTo 0
 End Function
 
@@ -186,7 +125,7 @@ Sub RunDiagnostics()
     Exit Sub
   End If
   WriteLog "starting diagnostics: " & script
-  sh.Run """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -File """ & script & """", 1, False
+  sh.Run """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -File """ & script & """ -StateDir """ & fso.GetParentFolderName(logPath) & """ -Trigger relaunch-failed", 1, False
   If Err.Number <> 0 Then WriteLog "diagnostics launch failed: " & Err.Number & " " & Err.Description
   On Error GoTo 0
 End Sub
@@ -194,98 +133,115 @@ End Sub
 ' The self check writes the report path into last-report.txt next to our log.
 ' Wait for it so the message box can name the exact file instead of saying
 ' "look on your Desktop somewhere".
-Function ReportPath(timeoutMs)
-  Dim pointer, f, stream, waited2
+Function ReportPath(timeoutMs, requestedAt)
+  Dim pointer, f, stream, elapsed
   ReportPath = ""
-  On Error Resume Next
   pointer = fso.BuildPath(fso.GetParentFolderName(logPath), "last-report.txt")
-  waited2 = 0
-  Do While waited2 < timeoutMs
+  On Error Resume Next
+  For elapsed = 0 To timeoutMs Step 1000
     If fso.FileExists(pointer) Then
       Set f = fso.GetFile(pointer)
-      If DateDiff("s", f.DateLastModified, Now) < 600 Then
-        Set stream = fso.OpenTextFile(pointer, 1)
-        ReportPath = Trim(stream.ReadAll())
+      If DateDiff("s", requestedAt, f.DateLastModified) >= 0 Then
+        Set stream = CreateObject("ADODB.Stream")
+        stream.Type = 2
+        stream.Charset = "utf-8"
+        stream.Open
+        stream.LoadFromFile pointer
+        ReportPath = Trim(stream.ReadText(-2))
         stream.Close
       End If
     End If
     If ReportPath <> "" Then Exit Function
     WScript.Sleep 1000
-    waited2 = waited2 + 1000
-  Loop
+  Next
   On Error GoTo 0
 End Function
 
 Sub ReportAndTell()
+  Dim requestedAt
+  requestedAt = Now
   RunDiagnostics
-  rp = ReportPath(60000)
+  rp = ReportPath(60000, requestedAt)
   If rp = "" Then rp = "(report is being written to the Desktop)"
   MsgBox msgFail & vbCrLf & vbCrLf & "Report: " & rp, 48, "dsh-hot-restart"
 End Sub
 
-' How many running processes are the very exe we are about to start.
-' Electron children (renderer, GPU, utility) carry --type= and are NOT a sign
-' that the app came up, so they are excluded.
-Function InstanceCount()
-  Dim q, p
-  InstanceCount = 0
+' Ignore Electron child roles and any instance already running before shutdown.
+Function ShellInstances(matchArguments)
+  Dim q, p, found, command, isShell
+  Set found = CreateObject("Scripting.Dictionary")
   On Error Resume Next
-  Set q = svc.ExecQuery("SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process WHERE Name='" & exeName & "'")
-  If IsObject(q) Then
-    For Each p In q
-      If StrComp(CStr(p.ExecutablePath), exePath, 1) = 0 Then
-        If InStr("" & p.CommandLine, "--type=") = 0 Then InstanceCount = InstanceCount + 1
-      End If
-    Next
-  End If
+  Set q = svc.ExecQuery("SELECT ProcessId, ExecutablePath, CommandLine, CreationDate FROM Win32_Process WHERE Name=" & Chr(34) & fso.GetFileName(exePath) & Chr(34))
+  For Each p In q
+    If StrComp("" & p.ExecutablePath, exePath, 1) = 0 Then
+      command = LCase("" & p.CommandLine)
+      isShell = InStr(command, "--type=") = 0 And InStr(command, "dsh-desktop-host") = 0 And InStr(command, "--expose-internals") = 0
+      If isShell And matchArguments Then isShell = LTrim(OriginalArguments(Trim("" & p.CommandLine))) = LTrim(launchArgs)
+      If isShell Then found.Add CStr(p.ProcessId), p
+    End If
+  Next
+  On Error GoTo 0
+  Set ShellInstances = found
+End Function
+
+Function PortListeners()
+  Set PortListeners = Nothing
+  If portNo <= 0 Then Exit Function
+  On Error Resume Next
+  Set PortListeners = GetObject("winmgmts:\\.\root\StandardCimv2").ExecQuery( _
+    "SELECT OwningProcess FROM MSFT_NetTCPConnection WHERE LocalPort=" & portNo & " AND State=2")
   On Error GoTo 0
 End Function
 
-Function PortBusy(portNumber)
-  Dim q
+Function PortBusy()
+  Dim listeners
   PortBusy = False
-  If portNumber <= 0 Then Exit Function
+  Set listeners = PortListeners()
   On Error Resume Next
-  Set q = GetObject("winmgmts:\\.\root\StandardCimv2").ExecQuery( _
-    "SELECT LocalPort FROM MSFT_NetTCPConnection WHERE LocalPort=" & portNumber & " AND State=2")
-  If IsObject(q) Then
-    If q.Count > 0 Then PortBusy = True
-  End If
+  If Not listeners Is Nothing Then PortBusy = listeners.Count > 0
   On Error GoTo 0
 End Function
 
-Function PortOwner(portNumber)
-  Dim q, c
-  PortOwner = 0
-  If portNumber <= 0 Then Exit Function
+Function OwnedListener()
+  Dim listeners, listener, process
+  Set OwnedListener = Nothing
+  Set listeners = PortListeners()
+  If listeners Is Nothing Then Exit Function
   On Error Resume Next
-  Set q = GetObject("winmgmts:\\.\root\StandardCimv2").ExecQuery( _
-    "SELECT OwningProcess FROM MSFT_NetTCPConnection WHERE LocalPort=" & portNumber & " AND State=2")
-  If IsObject(q) Then
-    For Each c In q
-      PortOwner = CLng(c.OwningProcess)
-    Next
-  End If
+  For Each listener In listeners
+    Set process = QueryProcess(listener.OwningProcess)
+    If Not process Is Nothing Then
+      If process.ParentProcessId = shellPid And process.CreationDate <> "" And process.ExecutablePath <> "" Then
+        Set OwnedListener = process
+        Exit Function
+      End If
+    End If
+  Next
   On Error GoTo 0
 End Function
 
-' Only ever stop something that belongs to our own DSH stack: the shell exe
-' itself, a node.exe runtime, or an Electron child carrying the app name.
-Function IsOurStack(pid)
-  Dim q, p, n
-  IsOurStack = False
-  If pid <= 0 Then Exit Function
-  On Error Resume Next
-  Set q = svc.ExecQuery("SELECT Name FROM Win32_Process WHERE ProcessId=" & pid)
-  If IsObject(q) Then
-    For Each p In q
-      n = LCase(CStr(p.Name))
-      If n = LCase(exeName) Then IsOurStack = True
-      If n = "node.exe" Then IsOurStack = True
-      If n = "electron.exe" Then IsOurStack = True
-    Next
-  End If
-  On Error GoTo 0
+Function SameListener(before, after)
+  SameListener = False
+  If before Is Nothing Or after Is Nothing Then Exit Function
+  SameListener = before.ProcessId = after.ProcessId And before.CreationDate = after.CreationDate _
+    And StrComp(before.ExecutablePath, after.ExecutablePath, 1) = 0
+End Function
+
+Function ElapsedMs(started)
+  Dim seconds
+  seconds = CDbl(Timer) - started
+  If seconds < 0 Then seconds = seconds + 86400
+  ElapsedMs = CLng(seconds * 1000)
+End Function
+
+Function WaitForPort(timeoutMs)
+  Dim elapsed
+  elapsed = CDbl(Timer)
+  Do
+    WaitForPort = Not PortBusy()
+    If WaitForPort Or ElapsedMs(elapsed) >= timeoutMs Then Exit Function
+    WScript.Sleep 250
+  Loop
 End Function
 
 ' Environment snapshot from the host: UTF-16LE, one NAME=VALUE per line, sitting next
@@ -294,7 +250,7 @@ End Function
 Sub LoadRelaunchEnv()
   Dim envFile, f, line, eq, name, value, loaded
   loaded = 0
-  envFile = fso.BuildPath(fso.GetParentFolderName(logPath), "relaunch-env.txt")
+  envFile = ticket & ".env"
   On Error Resume Next
   If Not fso.FileExists(envFile) Then
     WriteLog "env snapshot not found: " & envFile
@@ -312,53 +268,26 @@ Sub LoadRelaunchEnv()
     End If
   Loop
   f.Close
+  fso.DeleteFile envFile
   On Error GoTo 0
   WriteLog "env snapshot loaded: " & loaded & " vars"
 End Sub
 
-' The exact command line to bring DSH back.
-' It reuses **the arguments the shell was actually started with** - taken from WMI,
-' not re-invented. Without this, flags like --no-sandbox or a custom --user-data-dir
-' silently disappear on every restart (three other restart plugins do this; we did not).
-' Only the executable token is replaced; the rest is passed through verbatim, so no
-' re-quoting is involved.
-Function RelaunchCommand()
-  Dim q, p, cmd, rest, i, ch, started
-  RelaunchCommand = """" & exePath & """"
-  cmd = ""
-  On Error Resume Next
-  Set q = svc.ExecQuery("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" & shellPid)
-  If IsObject(q) Then
-    For Each p In q
-      cmd = "" & p.CommandLine
-    Next
-  End If
-  On Error GoTo 0
-  cmd = Trim(cmd)
-  If cmd = "" Then Exit Function
-  ' strip the first token: quoted ("...exe") or bare up to the first space
-  rest = ""
-  If Left(cmd, 1) = """" Then
-    started = False
-    For i = 2 To Len(cmd)
-      ch = Mid(cmd, i, 1)
-      If ch = """" Then
-        rest = Trim(Mid(cmd, i + 1))
-        started = True
-        Exit For
-      End If
-    Next
-    If Not started Then rest = ""
+Function OriginalArguments(command)
+  Dim boundary
+  If Left(command, 1) = """" Then
+    boundary = InStr(2, command, """")
+  ElseIf StrComp(Left(command, Len(exePath)), exePath, 1) = 0 Then
+    boundary = Len(exePath)
   Else
-    For i = 1 To Len(cmd)
-      ch = Mid(cmd, i, 1)
-      If ch = " " Then
-        rest = Trim(Mid(cmd, i + 1))
-        Exit For
-      End If
-    Next
+    boundary = 1
+    Do While boundary <= Len(command)
+      If Mid(command, boundary, 1) = " " Or Mid(command, boundary, 1) = vbTab Then Exit Do
+      boundary = boundary + 1
+    Loop
+    boundary = boundary - 1
   End If
-  If rest <> "" Then RelaunchCommand = """" & exePath & """ " & rest
+  OriginalArguments = Mid(command, boundary + 1)
 End Function
 
 ' Start DSH from this process: no console window (wscript has none) and the
@@ -366,8 +295,10 @@ End Function
 Function LaunchDirect()
   Dim cmd
   LaunchDirect = False
-  cmd = RelaunchCommand()
-  WriteLog "direct launch: " & cmd
+  cmd = launchCommand
+  ' WScript.Shell.Run expands percent-delimited environment variables.
+  If sh.ExpandEnvironmentStrings(cmd) <> cmd Then Exit Function
+  WriteLog "launching DSH directly"
   On Error Resume Next
   sh.CurrentDirectory = workDir
   sh.Run cmd, 0, False
@@ -395,16 +326,18 @@ End Function
 ' Showing a hidden window needs no foreground rights, so a background process can do it.
 ' Fire and forget: if it is blocked (antivirus, policy) the restart is unaffected and the
 ' user can still reach the window through the tray.
-Sub ShowMainWindow()
+Sub ShowMainWindow(targetPid, plannedExit)
   Dim script, psExe, cmd, startup, proc, showPid, rc
   On Error Resume Next
+  If plannedExit = "" Then Exit Sub
   script = fso.BuildPath(fso.GetParentFolderName(WScript.ScriptFullName), "show-window.ps1")
   If Not fso.FileExists(script) Then
     WriteLog "show skipped: " & script & " not found"
     Exit Sub
   End If
   psExe = sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe"
-  cmd = """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & script & """"
+  cmd = """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & script & """ -TargetPid " & targetPid & " -PlaceholderTitle """ & fso.GetBaseName(exePath) & """"
+  cmd = cmd & " -PlannedExitPath """ & plannedExit & """"
   ' Launch through WMI with ShowWindow = 0. Two reasons:
   '   1. a console program started with sh.Run can flash a white console window for a
   '      moment, and the user reads that as a bug (they reported exactly that);
@@ -434,7 +367,7 @@ Function LaunchViaWmi()
     ' NOTE: Win32_Process.Create returns a uint32 return code and fills the
     ' ByRef ProcessId - it does NOT return an object (assigning it with Set
     ' fails with "Object required", 424).
-    rc = cls.Create(RelaunchCommand(), workDir, Null, newPid)
+    rc = cls.Create(launchCommand, workDir, Null, newPid)
     If Err.Number = 0 Then
       WriteLog "create attempt " & attempt & " rc=" & rc & " pid=" & newPid
       If rc = 0 Then
@@ -452,164 +385,168 @@ Function LaunchViaWmi()
 End Function
 
 Function WaitForInstance(timeoutMs)
-  waited = 0
-  WaitForInstance = False
-  Do While waited < timeoutMs
-    If InstanceCount() > 0 Then
-      WaitForInstance = True
-      Exit Function
-    End If
+  Dim elapsed, found, key, candidate
+  WaitForInstance = 0
+  For elapsed = 0 To timeoutMs Step 250
+    Set found = ShellInstances(True)
+    For Each key In found.Keys
+      If Not previousInstances.Exists(key) Then
+        Set candidate = found(key)
+        newCreated = "" & candidate.CreationDate
+        WaitForInstance = candidate.ProcessId
+        Exit Function
+      End If
+    Next
     WScript.Sleep 250
-    waited = waited + 250
-  Loop
+  Next
 End Function
 
-WriteLog "helper started: shellPid=" & shellPid & " port=" & portNo & " exe=" & exePath
+Function PlannedExitPath(pid, creation)
+  Dim format
+  PlannedExitPath = ""
+  Set format = New RegExp
+  format.Pattern = "^\d{14}\.\d{6}[+-]\d{3}$"
+  If pid <= 0 Or Not format.Test(creation) Then Exit Function
+  PlannedExitPath = fso.BuildPath(fso.GetParentFolderName(ticket), "planned-exit-" & pid & "-" & creation)
+End Function
 
-If Not fso.FileExists(exePath) Then
-  ' Log only, no MsgBox: with the host watching for "helper ready" this abort is
-  ' reported to the user by the host itself, and a modal box here would just hang
-  ' around. A mangled exe path (non-ASCII install folder) lands exactly here.
-  WriteLog "ABORT: executable not found: " & exePath
+Sub MarkPlannedExit(marker)
+  Dim file
+  If marker = "" Then Exit Sub
+  On Error Resume Next
+  Set file = fso.CreateTextFile(marker, True)
+  file.Close
+  On Error GoTo 0
+End Sub
+
+Sub ClearPlannedExit(marker)
+  If marker = "" Then Exit Sub
+  On Error Resume Next
+  fso.DeleteFile marker
+  On Error GoTo 0
+End Sub
+
+Function WasRestartedAgain(pid, creation)
+  Dim marker
+  WasRestartedAgain = False
+  marker = PlannedExitPath(pid, creation)
+  If marker <> "" Then WasRestartedAgain = fso.FileExists(marker)
+End Function
+
+Sub CleanTicketFiles()
+  On Error Resume Next
+  fso.DeleteFile ticket & ".env"
+  fso.DeleteFile ticket & ".vbs"
+  On Error GoTo 0
+End Sub
+
+WriteLog "helper started: shellPid=" & shellPid & " port=" & portNo & " exe=" & exePath
+Set oldShell = QueryProcess(shellPid)
+If Not fso.FileExists(exePath) Or Not Identified(oldShell) Then
+  WriteLog "ABORT: original shell identity could not be confirmed"
   WScript.Quit 2
 End If
-
-' 0) cancellation check, before the host is allowed to touch anything.
-'    If the host gave up on this restart it deletes the ticket; then we must NOT
-'    force-terminate the shell - otherwise a cancelled restart still closes DSH
-'    25 seconds later, which is exactly the bug that broke a user's install.
-If Not TicketOk() Then
-  WriteLog "ABORT: restart ticket missing or stale; leaving DSH untouched"
+If IsNull(oldShell.CommandLine) Then WScript.Quit 2
+launchCommand = Trim(oldShell.CommandLine)
+If launchCommand = "" Then WScript.Quit 2
+launchArgs = OriginalArguments(launchCommand)
+launchCommand = """" & exePath & """" & launchArgs
+Set previousInstances = ShellInstances(False)
+Set listenerBefore = OwnedListener()
+If Not WaitForCommit() Then
+  WriteLog "ABORT: restart ticket was cancelled or never committed"
   WScript.Quit 5
 End If
-' Claim it: one ticket authorises exactly one restart.
-On Error Resume Next
-If ticket <> "" Then fso.DeleteFile ticket, True
-On Error GoTo 0
+LoadRelaunchEnv
+CleanTicketFiles
 
-' 0b) We validated the exe, the ticket and the pid: this is the handshake line the
-'     host waits for before it closes DSH. If the host does not see it, it abandons
-'     the restart and leaves DSH running - that is what keeps "closed but never
-'     came back" from ever happening again.
-WriteLog "helper ready: shellPid=" & shellPid & " port=" & portNo
-
-' 1) normal path: the host half already asked the shell to close.
-'    The host tries WM_CLOSE for a second and then force-kills, so 10 seconds of
-'    patience here is plenty.
+' Give the launcher time to flush its response before closing the window.
+WScript.Sleep 300
+Set oldShell = QueryProcess(shellPid)
+If Not Identified(oldShell) Then
+  WriteLog "ABORT: original shell changed before shutdown"
+  WScript.Quit 7
+End If
+' Record the validated target before closing it, so an earlier helper can
+' tell this deliberate exit from a crash during its startup observation.
+exitMarker = PlannedExitPath(shellPid, created)
+MarkPlannedExit exitMarker
+WriteLog "close requested: shellPid=" & shellPid
+phaseStart = CDbl(Timer)
+sh.Run """" & taskkillExe & """ /PID " & shellPid, 0, True
 waited = 0
-Do While Alive(shellPid) And waited < 10000
+Do While Alive(shellPid) And waited < 3000
   WScript.Sleep 250
   waited = waited + 250
 Loop
-WriteLog "shell gone after wait: " & (Not Alive(shellPid))
-
-' 2) fallback: the host never got to close it, or the close failed.
-'    Children are stopped too: the host half holds the web port, and a leftover
-'    host makes the new instance exit immediately with a bind error.
-'    Identity is checked first: if the PID has been reused by something else in the
-'    meantime, this "still alive" reading is about an unrelated process.
 If Alive(shellPid) Then
-  If Not Identified(shellPid) Then
-    WriteLog "ABORT: pid=" & shellPid & " is not the shell we were asked to restart; leaving it alone"
+  Set oldShell = QueryProcess(shellPid)
+  If Not Identified(oldShell) Then
+    ClearPlannedExit exitMarker
+    WriteLog "ABORT: original shell changed before forced shutdown"
     WScript.Quit 7
   End If
-  WriteLog "shell still alive; forcing termination from the helper"
-  TerminatePid shellPid, "shell"
-  KillChildren shellPid
+  On Error Resume Next
+  ok = oldShell.Terminate()
+  If Err.Number <> 0 Or ok <> 0 Then WriteLog "forced shutdown failed"
+  On Error GoTo 0
   waited = 0
   Do While Alive(shellPid) And waited < 15000
     WScript.Sleep 250
     waited = waited + 250
   Loop
-  WriteLog "shell gone after force: " & (Not Alive(shellPid))
-Else
-  KillChildren shellPid
 End If
-
 If Alive(shellPid) Then
-  WriteLog "ABORT: shell did not exit; not starting a second instance"
-  MsgBox msgFail, 48, "dsh-hot-restart"
+  ClearPlannedExit exitMarker
+  WriteLog "ABORT: shell did not exit"
+  MsgBox "DSH did not close. Please exit it from the tray and reopen it.", 48, "dsh-hot-restart"
   WScript.Quit 3
 End If
 
-' 3) let the listening socket go, so the new instance cannot hit EADDRINUSE
-WScript.Sleep 600
-waited = 0
-Do While PortBusy(portNo) And waited < 25000
-  WScript.Sleep 250
-  waited = waited + 250
-Loop
-WriteLog "port free: " & (Not PortBusy(portNo))
-
-' 3b) something still holds the port: it is a leftover part of our own stack
-'     (usually the host half), so stop it - otherwise DSH would come up and die.
-If PortBusy(portNo) Then
-  owner = PortOwner(portNo)
-  WriteLog "port still busy; owner pid=" & owner
-  If owner > 0 And IsOurStack(owner) Then
-    TerminatePid owner, "port holder"
-    waited = 0
-    Do While PortBusy(portNo) And waited < 10000
-      WScript.Sleep 250
-      waited = waited + 250
-    Loop
-    WriteLog "port free after stopping owner: " & (Not PortBusy(portNo))
+WriteLog "shell exited: shellPid=" & shellPid & " elapsedMs=" & ElapsedMs(phaseStart)
+phaseStart = CDbl(Timer)
+portFree = WaitForPort(25000)
+If Not portFree And Not listenerBefore Is Nothing Then
+  Set listenerAfter = OwnedListener()
+  If SameListener(listenerBefore, listenerAfter) Then
+    On Error Resume Next
+    ok = listenerAfter.Terminate()
+    WriteLog "residual DSH listener termination returned " & ok
+    On Error GoTo 0
+    portFree = WaitForPort(10000)
   End If
 End If
+WriteLog "port free: " & portFree & " elapsedMs=" & ElapsedMs(phaseStart)
 
-' 4) launch DSH.
-'    Order matters: try a **direct run from this wscript process** first.
-'    wscript has no console, and it carries the environment snapshot the host handed
-'    us - so the new DSH inherits the user's real environment (DSH_HOME, proxies,
-'    PATH, ...) instead of WmiPrvSE's.
-'    WMI is kept as the fallback: it is how DSH used to be started here, and it still
-'    works when the direct run is blocked.
-
-
-
-ok = LaunchDirect()
-If ok Then WriteLog "launch issued (direct)"
-' Show the real window only once its page is painted (show-window.ps1 waits for the real
-' title). Fired here, in parallel with the checks below.
-If ok Then ShowMainWindow
-If Not WaitForInstance(20000) Then
+newPid = 0
+If LaunchDirect() Then newPid = WaitForInstance(20000)
+If newPid = 0 Then
   WriteLog "direct launch did not come up; trying WMI"
-  ok = LaunchViaWmi()
-  If ok Then WriteLog "launch issued (wmi)"
-  If ok Then ShowMainWindow
+  If LaunchViaWmi() Then newPid = WaitForInstance(20000)
 End If
-
-' 5) verify it really came up, then fall back to other launch methods
-If WaitForInstance(20000) Then
-  WriteLog "new instance is up: " & InstanceCount()
-  ' It came up - but does it stay up? An instance that dies right after start is
-  ' exactly the "DSH closed and never came back" case users hit.
+If newPid = 0 Then
+  WriteLog "WMI launch did not come up; trying ShellExecute"
+  On Error Resume Next
+  CreateObject("Shell.Application").ShellExecute exePath, LTrim(launchArgs), workDir, "open", 1
+  On Error GoTo 0
+  newPid = WaitForInstance(15000)
+End If
+If newPid > 0 Then
+  ShowMainWindow newPid, PlannedExitPath(newPid, newCreated)
   WScript.Sleep 12000
-  If InstanceCount() > 0 Then
-    WriteLog "instance still alive after 12s"
+  If WasRestartedAgain(newPid, newCreated) Then
+    WriteLog "instance superseded by a later restart: " & newPid
     WScript.Quit 0
   End If
+  Set oldShell = QueryProcess(newPid)
+  If Not oldShell Is Nothing Then
+    If oldShell.CreationDate = newCreated And StrComp("" & oldShell.ExecutablePath, exePath, 1) = 0 Then
+      WriteLog "instance still alive after 12s: " & newPid
+      WScript.Quit 0
+    End If
+  End If
   WriteLog "instance disappeared within 12s of starting"
-  ReportAndTell
-  WScript.Quit 6
 End If
-WriteLog "not up yet; trying ShellExecute fallback"
-On Error Resume Next
-CreateObject("Shell.Application").ShellExecute exePath, "", workDir, "open", 1
-On Error GoTo 0
-If WaitForInstance(15000) Then
-  WriteLog "new instance is up after ShellExecute"
-  WScript.Quit 0
-End If
-WriteLog "not up yet; trying cmd start fallback"
-On Error Resume Next
-sh.Run "cmd /c start """" """ & exePath & """", 0, False
-On Error GoTo 0
-If WaitForInstance(15000) Then
-  WriteLog "new instance is up after cmd start"
-  WScript.Quit 0
-End If
-
 WriteLog "FAILED: could not start DSH automatically"
 ReportAndTell
 WScript.Quit 4

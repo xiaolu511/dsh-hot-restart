@@ -88,9 +88,8 @@ dsh plugin --profile web add dsh-hot-restart
    并且 exe 名字得像 DSH 应用，否则直接拒绝，绝不去杀终端里的 `dsh web`；
 3. 用 WMI 派发 `wscript.exe //B lib\relaunch.vbs`。wscript 是 GUI 子系统程序，不创建控制台；
    WMI 创建的进程脱离 DSH 的 Job，能活到外壳退出之后；
-4. 宿主回包给页面，700ms 后 `taskkill /F` 终结外壳进程；
-5. 助手等外壳退出，25 秒内没等到就自己用 WMI 强制结束，接着等 19387 端口释放，
-   最后用 WMI 拉起 DSH，新实例不继承任何控制台。
+4. 助手核对外壳的 PID、可执行文件和创建时间，保存原启动命令并回报就绪。宿主确认后才提交这次重启；
+5. 助手先请外壳正常退出，超时则重新核对进程身份后结束它。等待旧端口释放后，按原参数拉起 DSH，并显示新实例的窗口。
 
 日志在 `$DSH_HOME/hot-restart/`，里面有 `restart.log` 和 `last-restart.json`。
 
@@ -101,7 +100,7 @@ dsh-hot-restart/
 ├─ cordis.patch.yml          # bundle 挂载声明
 ├─ lib/
 │  ├─ index.js               # 宿主半区：注入行 + /dsh-hot-restart/* 路由 + 重启编排
-│  ├─ relaunch.vbs           # 重启助手首选：零控制台，等外壳退出后用 WMI 拉起 DSH
+│  ├─ relaunch.vbs           # 重启助手首选：校验、关闭并重新打开 DSH
 │  ├─ relaunch.ps1           # 助手兜底，只在系统禁用 wscript 或 VBScript 时用到
 │  └─ ui.js                  # 页面侧：固定位置的按钮，无构建步骤
 ├─ tools/
