@@ -8,6 +8,8 @@
 
 One fixed button inside the DSH window. Click it and DSH closes and reopens automatically. Right-click it for a **built-in self check**.
 
+If the button feels too loud, right-click it and pick **Switch to compact mode**: only a round arrow icon stays, with a transparent background, sitting next to the three window buttons in the top-right corner. Switch back any time; the choice is remembered on this machine.
+
 ## Built-in self check
 
 When the button does not work, when DSH closed and never came back, or when installing the plugin broke

@@ -487,6 +487,28 @@ async function call(path, options) {
 
   assert.match(ui, /addEventListener\('contextmenu'/, 'right-clicking the button opens a menu')
   assert.match(ui, /自检并生成诊断报告/, 'the menu offers the self check')
+  // 2026-12-10：有用户嫌按钮太显眼 → 右键菜单能切「简洁模式」（只剩图标、背景透明）
+  assert.match(ui, /MODE_KEY/, 'the display mode is remembered across reloads')
+  assert.match(ui, /data-mode="compact"/, 'compact mode has its own styling')
+  assert.match(ui, /切换为简洁模式/, 'the menu can switch to compact mode')
+  assert.match(ui, /切换为普通模式/, 'the menu can switch back to the normal button')
+  assert.match(ui, /function toggleMode/, 'the mode toggle exists')
+  assert.ok(
+    /#dsh-hr-btn\[data-mode="compact"\] \.dsh-hr-btn-label\{display:none\}/.test(ui),
+    'compact mode hides the text label',
+  )
+  // 2026-12-10 主人要求：切换显示方式放到菜单顶端；提示条跟着按钮位置走，不许留在左下角
+  assert.ok(
+    ui.indexOf('切换为简洁模式') < ui.indexOf('自检并生成诊断报告'),
+    'the mode switch is the first menu entry',
+  )
+  assert.match(ui, /function placeToast/, 'the toast is positioned from the button, not pinned to the corner')
+  // 2026-12-10：提示条要有渐入/渐出，默认停留不许超过 2.5 秒（原来 4 秒他嫌长）
+  assert.match(ui, /var TOAST_MS = 2400/, 'toast lifetime is short by default')
+  assert.ok(
+    /\.dsh-hr-toast\.is-in\{opacity:1;/.test(ui) && /\.dsh-hr-toast\.is-out\{opacity:0;/.test(ui),
+    'toast fades in and out',
+  )
   assert.match(ui, /function runSelfCheck/, 'the page can ask the host for a self check')
   assert.match(ui, /autoDiagnose\('restart-refused'\)/, 'a refused restart runs the self check automatically')
   assert.match(ui, /autoDiagnose\('button-blocked'\)/, 'clicking a blocked button runs the self check too')
